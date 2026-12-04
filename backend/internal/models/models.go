@@ -61,6 +61,8 @@ type Spread struct {
 	WithdrawEnable   *bool     `json:"withdrawEnable"`
 	DepositNetworks  []string  `json:"depositNetworks,omitempty"`
 	DepositKnown     bool      `json:"depositKnown"`
+	ArbReady         bool      `json:"arbReady"`
+	ArbBlockReason   string    `json:"arbBlockReason,omitempty"`
 	HasCall          bool      `json:"hasCall"`
 	CallSide         string    `json:"callSide,omitempty"`
 	SeenAt           time.Time `json:"seenAt"`

@@ -21,6 +21,8 @@ export type Spread = {
   withdrawEnable: boolean | null;
   depositNetworks?: string[];
   depositKnown: boolean;
+  arbReady: boolean;
+  arbBlockReason?: string;
   hasCall: boolean;
   callSide?: string;
   seenAt: string;

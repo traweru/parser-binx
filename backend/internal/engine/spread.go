@@ -189,6 +189,26 @@ func (e *Engine) compute() []models.Spread {
 				sp.WithdrawEnable = &f
 			}
 		}
+		sp.ArbReady = sp.BingXTradable && sp.DexSwappable
+		if !sp.BingXTradable {
+			sp.ArbBlockReason = "bingx_trade_closed"
+		} else if !sp.DexSwappable {
+			sp.ArbBlockReason = "dex_swap_unavailable"
+		}
+		if e.meta != nil && e.meta.HasDepositAPI() {
+			if sp.DepositEnable == nil || sp.WithdrawEnable == nil {
+				sp.ArbReady = false
+				if sp.ArbBlockReason == "" {
+					sp.ArbBlockReason = "deposit_status_unknown"
+				}
+			} else if !*sp.DepositEnable {
+				sp.ArbReady = false
+				sp.ArbBlockReason = "deposit_closed"
+			} else if !*sp.WithdrawEnable {
+				sp.ArbReady = false
+				sp.ArbBlockReason = "withdraw_closed"
+			}
+		}
 		out = append(out, sp)
 	}
 

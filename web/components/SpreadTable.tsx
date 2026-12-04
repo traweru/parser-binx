@@ -38,6 +38,8 @@ export function SpreadTable({
             <th>Swap BingX</th>
             <th>Swap DEX</th>
             <th>Deposit</th>
+            <th>Withdraw</th>
+            <th>Arb Ready</th>
             <th>Call</th>
             <th>Time</th>
           </tr>
@@ -82,6 +84,16 @@ export function SpreadTable({
                 {r.depositNetworks?.length ? (
                   <span className="muted tiny"> {r.depositNetworks.slice(0, 2).join(",")}</span>
                 ) : null}
+              </td>
+              <td>
+                <span className={flagClass(r.withdrawEnable, r.depositKnown)}>
+                  {flag(r.withdrawEnable, r.depositKnown)}
+                </span>
+              </td>
+              <td title={r.arbBlockReason || undefined}>
+                <span className={r.arbReady ? "badge ok" : "badge no"}>
+                  {r.arbReady ? "YES" : "NO"}
+                </span>
               </td>
               <td>
                 {r.hasCall ? (
