@@ -1,0 +1,4 @@
+# Add one channel username or numeric ID per line.
+# Examples:
+# @my_calls_channel
+# -1001234567890

@@ -1,0 +1,10 @@
+.env
+*.exe
+*.db
+backend/data/
+backend/server.exe
+web/node_modules/
+web/.next/
+web/out/
+.DS_Store
+*.log
