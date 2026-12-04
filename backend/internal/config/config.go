@@ -11,9 +11,12 @@ import (
 type Config struct {
 	HTTPAddr           string
 	RedisURL           string
-	TelegramToken      string
-	TelegramAlertChat  int64
-	MinSpreadPct       float64
+	TelegramToken         string
+	TelegramAlertChat     int64
+	TelegramAlertHighPct  float64
+	TelegramTopicVIP      int
+	TelegramTopicRegular  int
+	MinSpreadPct          float64
 	MinCEXVolume       float64
 	MinDEXLiquidity    float64
 	DexCacheSeconds    int
@@ -63,8 +66,11 @@ func Load() Config {
 		WalletDBPath:     getenv("WALLET_DB_PATH", "data/wallets.json"),
 		PostgresURL:      getenv("POSTGRES_URL", ""),
 		SQLitePath:      getenv("SQLITE_PATH", "data/app.db"),
-		TelegramAlertChat: getenvInt64("TELEGRAM_ALERT_CHAT_ID", 0),
-		AllowedTGUserIDs:  parseIDSet(getenv("TELEGRAM_ALLOWED_USERS", "")),
+		TelegramAlertChat:    getenvInt64("TELEGRAM_ALERT_CHAT_ID", 0),
+		TelegramAlertHighPct: getenvFloat("TELEGRAM_ALERT_HIGH_PCT", 25),
+		TelegramTopicVIP:     getenvInt("TELEGRAM_TOPIC_VIP", 0),
+		TelegramTopicRegular: getenvInt("TELEGRAM_TOPIC_REGULAR", 0),
+		AllowedTGUserIDs:     parseIDSet(getenv("TELEGRAM_ALLOWED_USERS", "")),
 	}
 	return cfg
 }

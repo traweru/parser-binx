@@ -14,12 +14,14 @@ import (
 )
 
 type Bot struct {
-	cfg      config.Config
-	settings *config.Settings
-	store    *store.Store
-	bot      *tele.Bot
-	mu       sync.Mutex
+	cfg       config.Config
+	settings  *config.Settings
+	store     *store.Store
+	bot       *tele.Bot
+	mu        sync.Mutex
 	lastAlert map[string]time.Time
+	topicVIP  int
+	topicReg  int
 }
 
 func New(cfg config.Config, settings *config.Settings, st *store.Store) (*Bot, error) {
@@ -40,6 +42,8 @@ func New(cfg config.Config, settings *config.Settings, st *store.Store) (*Bot, e
 		store:     st,
 		bot:       b,
 		lastAlert: make(map[string]time.Time),
+		topicVIP:  cfg.TelegramTopicVIP,
+		topicReg:  cfg.TelegramTopicRegular,
 	}
 	tb.register()
 	return tb, nil
@@ -52,6 +56,8 @@ func (b *Bot) register() {
 	b.bot.Handle("/remove_channel", b.cmdRemoveChannel)
 	b.bot.Handle("/list_channels", b.cmdListChannels)
 	b.bot.Handle("/set_threshold", b.cmdSetThreshold)
+	b.bot.Handle("/setup_topics", b.cmdSetupTopics)
+	b.bot.Handle("/chatid", b.cmdChatID)
 	b.bot.Handle(tele.OnChannelPost, b.onChannelPost)
 	b.bot.Handle(tele.OnText, b.onTextFallback)
 }
@@ -80,7 +86,7 @@ func (b *Bot) cmdStart(c tele.Context) error {
 	if !b.allowed(c) {
 		return c.Send("Access denied")
 	}
-	return c.Send("Parser BinX bot.\nCommands:\n/add_channel @name\n/remove_channel @name\n/list_channels\n/set_threshold 1.5\n/status")
+	return c.Send("Parser BinX bot.\nCommands:\n/add_channel @name\n/remove_channel @name\n/list_channels\n/set_threshold 1.5\n/status\n/chatid\n/setup_topics")
 }
 
 func (b *Bot) cmdStatus(c tele.Context) error {
@@ -145,6 +151,65 @@ func (b *Bot) cmdSetThreshold(c tele.Context) error {
 	return c.Send(fmt.Sprintf("Threshold set to %.2f%% (runtime; set MIN_SPREAD_PCT in .env for persist)", v))
 }
 
+func (b *Bot) cmdChatID(c tele.Context) error {
+	if !b.allowed(c) {
+		return c.Send("Access denied")
+	}
+	chat := c.Chat()
+	if chat == nil {
+		return c.Send("No chat")
+	}
+	thread := 0
+	if msg := c.Message(); msg != nil {
+		thread = msg.ThreadID
+	}
+	return c.Send(fmt.Sprintf("chat_id=%d\ntopic_id=%d\nType: %s", chat.ID, thread, chat.Type))
+}
+
+func (b *Bot) cmdSetupTopics(c tele.Context) error {
+	if !b.allowed(c) {
+		return c.Send("Access denied")
+	}
+	chat := c.Chat()
+	if chat == nil {
+		return c.Send("No chat")
+	}
+	if chat.Type != tele.ChatSuperGroup {
+		return c.Send("Нужна супергруппа с Topics (форум).\n1) Создай группу → Topics → On\n2) Добавь бота админом (manage topics)\n3) Напиши /setup_topics в группе")
+	}
+	vip, err := b.bot.CreateTopic(chat, &tele.Topic{Name: "VIP арбитраж"})
+	if err != nil {
+		return c.Send("Не удалось создать VIP тему (бот должен быть админом с Manage Topics): " + err.Error())
+	}
+	reg, err := b.bot.CreateTopic(chat, &tele.Topic{Name: "Обычный арбитраж"})
+	if err != nil {
+		return c.Send("VIP ok, обычная тема ошибка: " + err.Error())
+	}
+	b.mu.Lock()
+	b.topicVIP = vip.ThreadID
+	b.topicReg = reg.ThreadID
+	b.mu.Unlock()
+
+	markup := &tele.ReplyMarkup{}
+	btnBing := markup.URL("BingX", "https://bingx.com")
+	btnDex := markup.URL("DexScreener", "https://dexscreener.com")
+	markup.Inline(markup.Row(btnBing, btnDex))
+
+	_, _ = b.bot.Send(chat, "VIP арбитраж — полностью проверенный arb (deposit/withdraw/trade/swap).", &tele.SendOptions{
+		ThreadID:    vip.ThreadID,
+		ReplyMarkup: markup,
+	})
+	_, _ = b.bot.Send(chat, "Обычный арбитраж — большой спред без полного подтверждения (часто можно на фьючах).", &tele.SendOptions{
+		ThreadID:    reg.ThreadID,
+		ReplyMarkup: markup,
+	})
+
+	return c.Send(fmt.Sprintf(
+		"Темы созданы.\nTELEGRAM_ALERT_CHAT_ID=%d\nTELEGRAM_TOPIC_VIP=%d\nTELEGRAM_TOPIC_REGULAR=%d\nПропиши в .env и перезапусти бэкенд.",
+		chat.ID, vip.ThreadID, reg.ThreadID,
+	))
+}
+
 func (b *Bot) onChannelPost(c tele.Context) error {
 	msg := c.Message()
 	if msg == nil || msg.Chat == nil {
@@ -198,17 +263,29 @@ func normalizeChannel(s string) string {
 	return strings.ToLower(s)
 }
 
-// AlertSpreads sends de-duplicated alerts for strong spreads.
+// AlertSpreads routes arb-ready spreads to VIP topic and large
+// unconfirmed spreads (>= TELEGRAM_ALERT_HIGH_PCT) to regular topic.
 func (b *Bot) AlertSpreads(spreads []models.Spread) {
 	if b.cfg.TelegramAlertChat == 0 {
 		return
 	}
+	minPct := b.settings.GetMinSpread()
+	highPct := b.cfg.TelegramAlertHighPct
+	if highPct <= 0 {
+		highPct = 25
+	}
 	now := time.Now()
 	for _, s := range spreads {
-		if s.SpreadPct < b.settings.GetMinSpread() {
+		vipOK := s.ArbReady && s.SpreadPct >= minPct
+		regOK := !s.ArbReady && s.SpreadPct >= highPct
+		if !vipOK && !regOK {
 			continue
 		}
-		key := string(s.Market) + ":" + s.Symbol
+		kind := "regular"
+		if vipOK {
+			kind = "vip"
+		}
+		key := kind + ":" + string(s.Market) + ":" + s.Symbol
 		b.mu.Lock()
 		last, ok := b.lastAlert[key]
 		if ok && now.Sub(last) < 2*time.Minute {
@@ -216,12 +293,63 @@ func (b *Bot) AlertSpreads(spreads []models.Spread) {
 			continue
 		}
 		b.lastAlert[key] = now
+		topicVIP, topicReg := b.topicVIP, b.topicReg
 		b.mu.Unlock()
 
+		threadID := 0
+		tag := "ОБЫЧНЫЙ"
+		if vipOK {
+			threadID = topicVIP
+			tag = "VIP"
+		} else {
+			threadID = topicReg
+		}
+
+		dep, wd := "?", "?"
+		if s.DepositEnable != nil {
+			if *s.DepositEnable {
+				dep = "open"
+			} else {
+				dep = "closed"
+			}
+		}
+		if s.WithdrawEnable != nil {
+			if *s.WithdrawEnable {
+				wd = "open"
+			} else {
+				wd = "closed"
+			}
+		}
+
+		bingURL := s.BingXTradeURL
+		if bingURL == "" {
+			bingURL = "https://bingx.com"
+		}
+		dexURL := s.DexTradeURL
+		if dexURL == "" {
+			dexURL = s.PairURL
+		}
+		if dexURL == "" {
+			dexURL = "https://dexscreener.com"
+		}
+
 		text := fmt.Sprintf(
-			"Spread %.2f%%\n%s %s\nBingX: %.6g\nDEX: %.6g\nDir: %s\nLiq: %.0f\n%s",
-			s.SpreadPct, s.Market, s.Symbol, s.CEXPrice, s.DEXPrice, s.Direction, s.DEXLiq, s.PairURL,
+			"[%s] %s %.2f%%\n%s %s\nBingX: %.6g | DEX: %.6g\nDir: %s | Liq: %.0f\nDeposit: %s | Withdraw: %s\nTradable: %v | DEX swap: %v",
+			tag, s.Symbol, s.SpreadPct, s.Market, s.Symbol, s.CEXPrice, s.DEXPrice, s.Direction, s.DEXLiq,
+			dep, wd, s.BingXTradable, s.DexSwappable,
 		)
-		_, _ = b.bot.Send(&tele.Chat{ID: b.cfg.TelegramAlertChat}, text)
+
+		markup := &tele.ReplyMarkup{}
+		btnBing := markup.URL("BingX", bingURL)
+		btnDex := markup.URL("DexScreener", dexURL)
+		markup.Inline(markup.Row(btnBing, btnDex))
+
+		opts := &tele.SendOptions{ReplyMarkup: markup, DisableWebPagePreview: true}
+		if threadID > 1 {
+			opts.ThreadID = threadID
+		}
+		if _, err := b.bot.Send(&tele.Chat{ID: b.cfg.TelegramAlertChat}, text, opts); err != nil {
+			log.Printf("telegram alert send: %v", err)
+		}
 	}
 }
