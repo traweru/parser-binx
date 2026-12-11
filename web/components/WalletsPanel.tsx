@@ -1,9 +1,10 @@
 "use client";
 
+import { memo } from "react";
 import { fmtTime, fmtUsd } from "@/lib/format";
 import type { Wallet } from "@/lib/types";
 
-export function WalletsPanel({ wallets }: { wallets: Wallet[] }) {
+export const WalletsPanel = memo(function WalletsPanel({ wallets }: { wallets: Wallet[] }) {
   return (
     <section>
       <h2 className="section-title">Wallet Database</h2>
@@ -43,7 +44,7 @@ export function WalletsPanel({ wallets }: { wallets: Wallet[] }) {
       </div>
     </section>
   );
-}
+});
 
 function shortAddr(a: string): string {
   if (!a || a.length < 12) return a;

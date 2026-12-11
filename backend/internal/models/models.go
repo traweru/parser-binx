@@ -20,17 +20,18 @@ type Ticker struct {
 }
 
 type DexPair struct {
-	Symbol     string    `json:"symbol"`
-	PriceUSD   float64   `json:"priceUsd"`
-	Liquidity  float64   `json:"liquidity"`
-	VolumeM5   float64   `json:"volumeM5"`
-	VolumeH1   float64   `json:"volumeH1"`
-	VolumeH24  float64   `json:"volumeH24"`
-	ChainID    string    `json:"chainId"`
-	DexID      string    `json:"dexId"`
-	PairURL    string    `json:"pairUrl"`
-	PairAddr   string    `json:"pairAddress"`
-	UpdatedAt  time.Time `json:"updatedAt"`
+	Symbol       string    `json:"symbol"`
+	PriceUSD     float64   `json:"priceUsd"`
+	Liquidity    float64   `json:"liquidity"`
+	VolumeM5     float64   `json:"volumeM5"`
+	VolumeH1     float64   `json:"volumeH1"`
+	VolumeH24    float64   `json:"volumeH24"`
+	ChainID      string    `json:"chainId"`
+	DexID        string    `json:"dexId"`
+	PairURL      string    `json:"pairUrl"`
+	PairAddr     string    `json:"pairAddress"`
+	TokenAddress string    `json:"tokenAddress,omitempty"`
+	UpdatedAt    time.Time `json:"updatedAt"`
 }
 
 type Direction string

@@ -130,6 +130,10 @@ main {
   letter-spacing: -0.01em;
 }
 
+.tab-panel[hidden] {
+  display: none !important;
+}
+
 .table-wrap {
   overflow: auto;
   border: 1px solid var(--line);

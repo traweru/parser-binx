@@ -17,19 +17,21 @@ const dexSearchURL = "https://api.dexscreener.com/latest/dex/search"
 
 type DexCache struct {
 	mu          sync.RWMutex
-	pairs       map[string][]models.DexPair // candidates per base symbol
+	pairs       map[string][]models.DexPair // candidates per base symbol (main contract only)
 	fetchedAt   map[string]time.Time
 	ttl         time.Duration
 	minLiq      float64
+	minVolH24   float64
 	tokenBucket chan struct{}
 }
 
-func NewDexCache(cacheSeconds int, minLiquidity float64) *DexCache {
+func NewDexCache(cacheSeconds int, minLiquidity, minVolumeH24 float64) *DexCache {
 	d := &DexCache{
 		pairs:       make(map[string][]models.DexPair),
 		fetchedAt:   make(map[string]time.Time),
 		ttl:         time.Duration(cacheSeconds) * time.Second,
 		minLiq:      minLiquidity,
+		minVolH24:   minVolumeH24,
 		tokenBucket: make(chan struct{}, 5),
 	}
 	// ~4.5 req/s ≈ 270/min under DexScreener 300/min limit
@@ -47,11 +49,13 @@ func NewDexCache(cacheSeconds int, minLiquidity float64) *DexCache {
 }
 
 func (d *DexCache) Get(symbol string) (models.DexPair, bool) {
-	return d.BestFor(symbol, 0)
+	return d.BestFor(symbol, 0, nil)
 }
 
-// BestFor picks the candidate closest to refPrice (if >0), otherwise highest liquidity.
-func (d *DexCache) BestFor(symbol string, refPrice float64) (models.DexPair, bool) {
+// BestFor picks the candidate closest to refPrice (if >0), otherwise highest organic volume.
+// When preferChains is non-empty (BingX deposit networks mapped to DexScreener), only those
+// chains are considered — so CRO/ERC20 never matches a Solana wash farm.
+func (d *DexCache) BestFor(symbol string, refPrice float64, preferChains []string) (models.DexPair, bool) {
 	base := BaseSymbol(symbol)
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -59,27 +63,47 @@ func (d *DexCache) BestFor(symbol string, refPrice float64) (models.DexPair, boo
 	if len(cands) == 0 {
 		return models.DexPair{}, false
 	}
-	best := cands[0]
+	prefer := make(map[string]struct{}, len(preferChains))
+	for _, c := range preferChains {
+		c = strings.ToLower(strings.TrimSpace(c))
+		if c != "" {
+			prefer[c] = struct{}{}
+		}
+	}
+	restrict := len(prefer) > 0
+
+	best := models.DexPair{}
 	bestScore := -1.0
 	for _, p := range cands {
+		if restrict {
+			if _, ok := prefer[strings.ToLower(p.ChainID)]; !ok {
+				continue
+			}
+		}
+		vol := organicVolumeScore(p.VolumeM5, p.VolumeH1, p.VolumeH24)
+		if vol <= 0 {
+			vol = p.VolumeH24
+		}
 		if refPrice > 0 {
 			diff := absRatio(p.PriceUSD, refPrice)
 			// reject obvious ticker collisions (>60% price gap)
 			if diff > 0.60 {
 				continue
 			}
-			score := p.Liquidity / (1 + diff*10)
+			score := (vol*3 + p.Liquidity) / (1 + diff*10)
 			if score > bestScore {
 				bestScore = score
 				best = p
 			}
 			continue
 		}
-		if p.Liquidity > best.Liquidity {
+		score := vol*3 + p.Liquidity
+		if score > bestScore {
+			bestScore = score
 			best = p
 		}
 	}
-	if refPrice > 0 && bestScore < 0 {
+	if bestScore < 0 {
 		return models.DexPair{}, false
 	}
 	return best, true
@@ -139,8 +163,9 @@ func (d *DexCache) fetchOne(ctx context.Context, base string) error {
 	case <-d.tokenBucket:
 	}
 
+	// Query by ticker only — "BASE/USDT" makes DexScreener return unrelated junk.
 	q := url.Values{}
-	q.Set("q", base+"/USDT")
+	q.Set("q", base)
 	var resp struct {
 		Pairs []struct {
 			ChainID     string `json:"chainId"`
@@ -148,7 +173,8 @@ func (d *DexCache) fetchOne(ctx context.Context, base string) error {
 			URL         string `json:"url"`
 			PairAddress string `json:"pairAddress"`
 			BaseToken   struct {
-				Symbol string `json:"symbol"`
+				Address string `json:"address"`
+				Symbol  string `json:"symbol"`
 			} `json:"baseToken"`
 			QuoteToken struct {
 				Symbol string `json:"symbol"`
@@ -169,7 +195,13 @@ func (d *DexCache) fetchOne(ctx context.Context, base string) error {
 		return err
 	}
 
-	cands := make([]models.DexPair, 0, 8)
+	type rawCand struct {
+		pair models.DexPair
+		key  string // chain:tokenAddress — identifies the contract
+	}
+	raw := make([]rawCand, 0, len(resp.Pairs))
+	volByContract := make(map[string]float64)
+
 	for _, p := range resp.Pairs {
 		if !quoteIsStable(p.QuoteToken.Symbol) {
 			continue
@@ -178,28 +210,95 @@ func (d *DexCache) fetchOne(ctx context.Context, base string) error {
 			continue
 		}
 		price := parseFloat(p.PriceUsd)
-		if price <= 0 || p.Liquidity.USD < d.minLiq {
+		if price <= 0 {
 			continue
 		}
-		cands = append(cands, models.DexPair{
-			Symbol:    base,
-			PriceUSD:  price,
-			Liquidity: p.Liquidity.USD,
-			VolumeM5:  p.Volume.M5,
-			VolumeH1:  p.Volume.H1,
-			VolumeH24: p.Volume.H24,
-			ChainID:   p.ChainID,
-			DexID:     p.DexID,
-			PairURL:   p.URL,
-			PairAddr:  p.PairAddress,
-			UpdatedAt: time.Now().UTC(),
-		})
+		tokenAddr := strings.ToLower(strings.TrimSpace(p.BaseToken.Address))
+		if tokenAddr == "" || p.PairAddress == "" {
+			continue
+		}
+		if isFakeLiquidity(p.Liquidity.USD, p.Volume.M5, p.Volume.H1, p.Volume.H24) {
+			continue
+		}
+		cand := models.DexPair{
+			Symbol:       base,
+			PriceUSD:     price,
+			Liquidity:    p.Liquidity.USD,
+			VolumeM5:     p.Volume.M5,
+			VolumeH1:     p.Volume.H1,
+			VolumeH24:    p.Volume.H24,
+			ChainID:      p.ChainID,
+			DexID:        p.DexID,
+			PairURL:      p.URL,
+			PairAddr:     p.PairAddress,
+			TokenAddress: tokenAddr,
+			UpdatedAt:    time.Now().UTC(),
+		}
+		key := strings.ToLower(p.ChainID) + ":" + tokenAddr
+		raw = append(raw, rawCand{pair: cand, key: key})
+		volByContract[key] += organicVolumeScore(p.Volume.M5, p.Volume.H1, p.Volume.H24)
 	}
+
+	if len(raw) == 0 {
+		d.mu.Lock()
+		d.fetchedAt[base] = time.Now().UTC()
+		d.pairs[base] = nil
+		d.mu.Unlock()
+		return nil
+	}
+
+	// Main contract per chain (not globally) — Solana wash farms must not beat ERC20 CRO/ICP.
+	mainByChain := make(map[string]string)
+	mainVolByChain := make(map[string]float64)
+	for k, v := range volByContract {
+		chain, _, _ := strings.Cut(k, ":")
+		if v > mainVolByChain[chain] {
+			mainVolByChain[chain] = v
+			mainByChain[chain] = k
+		}
+	}
+	allowed := make(map[string]struct{}, len(mainByChain))
+	for _, k := range mainByChain {
+		allowed[k] = struct{}{}
+	}
+
+	cands := make([]models.DexPair, 0, 16)
+	for _, r := range raw {
+		if _, ok := allowed[r.key]; !ok {
+			continue
+		}
+		if r.pair.Liquidity < d.minLiq {
+			continue
+		}
+		if d.minVolH24 > 0 && r.pair.VolumeH24 < d.minVolH24 {
+			continue
+		}
+		cands = append(cands, r.pair)
+	}
+
+	// If volume filter wiped everything, keep liquid main-contract pairs anyway.
+	if len(cands) == 0 {
+		for _, r := range raw {
+			if _, ok := allowed[r.key]; !ok {
+				continue
+			}
+			if r.pair.Liquidity < d.minLiq {
+				continue
+			}
+			cands = append(cands, r.pair)
+		}
+	}
+
 	sort.Slice(cands, func(i, j int) bool {
-		return cands[i].Liquidity > cands[j].Liquidity
+		si := organicVolumeScore(cands[i].VolumeM5, cands[i].VolumeH1, cands[i].VolumeH24)
+		sj := organicVolumeScore(cands[j].VolumeM5, cands[j].VolumeH1, cands[j].VolumeH24)
+		if si == sj {
+			return cands[i].Liquidity > cands[j].Liquidity
+		}
+		return si > sj
 	})
-	if len(cands) > 12 {
-		cands = cands[:12]
+	if len(cands) > 24 {
+		cands = cands[:24]
 	}
 
 	d.mu.Lock()
@@ -210,12 +309,30 @@ func (d *DexCache) fetchOne(ctx context.Context, base string) error {
 }
 
 func quoteIsStable(sym string) bool {
-	switch strings.ToUpper(sym) {
-	case "USDT", "USDC", "USD", "DAI", "BUSD", "FDUSD":
+	switch strings.ToUpper(strings.TrimSpace(sym)) {
+	case "USDT", "USDC", "USD", "DAI", "BUSD", "FDUSD", "USDT0", "USDC.E":
 		return true
 	default:
 		return false
 	}
+}
+
+// isFakeLiquidity rejects honeypot/scam pools with huge locked liq and near-zero / wash volume.
+func isFakeLiquidity(liq, volM5, volH1, volH24 float64) bool {
+	if liq <= 0 {
+		return true
+	}
+	if liq >= 100_000 && volH24 < 1_000 {
+		return true
+	}
+	if liq >= 50_000 && volH24/liq < 0.001 {
+		return true
+	}
+	// Giant "liquidity" with no fresh flow but inflated H24 — typical wash farm mirrors.
+	if liq >= 1_000_000 && volM5 < 1 && volH1 > 5_000 && volH24 >= 50_000 {
+		return true
+	}
+	return false
 }
 
 func (d *DexCache) Stats() string {

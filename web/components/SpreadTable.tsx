@@ -1,5 +1,6 @@
 "use client";
 
+import { memo } from "react";
 import type { Spread } from "@/lib/types";
 import { directionLabel, fmtPrice, fmtTime, fmtUsd } from "@/lib/format";
 
@@ -13,7 +14,7 @@ function flagClass(ok: boolean | null | undefined, known = true): string {
   return ok ? "badge ok" : "badge no";
 }
 
-export function SpreadTable({
+export const SpreadTable = memo(function SpreadTable({
   rows,
   empty,
 }: {
@@ -45,8 +46,8 @@ export function SpreadTable({
           </tr>
         </thead>
         <tbody>
-          {rows.map((r, i) => (
-            <tr key={`${r.market}-${r.symbol}-${r.seenAt}-${i}`}>
+          {rows.map((r) => (
+            <tr key={`${r.market}-${r.symbol}-${r.seenAt}`}>
               <td className="mono">{r.symbol}</td>
               <td>
                 <span className="badge">{r.market}</span>
@@ -113,4 +114,4 @@ export function SpreadTable({
       </table>
     </div>
   );
-}
+});

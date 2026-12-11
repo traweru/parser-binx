@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { startTransition, useDeferredValue, useEffect, useMemo, useState } from "react";
 import { ActivityPanel } from "@/components/ActivityPanel";
 import { SpreadTable } from "@/components/SpreadTable";
 import { WalletsPanel } from "@/components/WalletsPanel";
@@ -8,6 +8,7 @@ import type { Call, Spread, Wallet, WhaleEvent } from "@/lib/types";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8080";
 const WS_URL = process.env.NEXT_PUBLIC_WS_URL || "ws://127.0.0.1:8080/ws/spreads";
+const HISTORY_LIMIT = 150;
 
 type MarketFilter = "all" | "spot" | "futures";
 type Tab = "market" | "wallets";
@@ -44,8 +45,10 @@ export default function HomePage() {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === "spreads" && Array.isArray(msg.payload)) {
-            setLive(msg.payload);
-            setUpdatedAt(new Date().toLocaleTimeString("ru-RU", { hour12: false }));
+            startTransition(() => {
+              setLive(msg.payload);
+              setUpdatedAt(new Date().toLocaleTimeString("ru-RU", { hour12: false }));
+            });
           }
         } catch {
           /* ignore */
@@ -62,7 +65,8 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
-    const load = async () => {
+    let cancelled = false;
+    const loadCore = async () => {
       try {
         const [liveRes, histRes, callsRes, whalesRes] = await Promise.all([
           fetch(`${API_URL}/api/spreads/live`),
@@ -70,13 +74,18 @@ export default function HomePage() {
           fetch(`${API_URL}/api/calls`),
           fetch(`${API_URL}/api/whales`),
         ]);
+        if (cancelled) return;
         if (liveRes.ok) {
           const data = await liveRes.json();
-          if (Array.isArray(data.spreads)) setLive(data.spreads);
+          if (Array.isArray(data.spreads)) {
+            startTransition(() => setLive(data.spreads));
+          }
         }
         if (histRes.ok) {
           const data = await histRes.json();
-          if (Array.isArray(data.spreads)) setHistory(data.spreads);
+          if (Array.isArray(data.spreads)) {
+            startTransition(() => setHistory(data.spreads));
+          }
         }
         if (callsRes.ok) {
           const data = await callsRes.json();
@@ -86,32 +95,63 @@ export default function HomePage() {
           const data = await whalesRes.json();
           if (Array.isArray(data.events)) setWhales(data.events);
         }
-        if (tab === "wallets") {
-          const walletsRes = await fetch(`${API_URL}/api/wallets?limit=200`);
-          if (walletsRes.ok) {
-            const data = await walletsRes.json();
-            if (Array.isArray(data.wallets)) setWallets(data.wallets);
-          }
-        }
       } catch {
         /* backend may be starting */
       }
     };
-    load();
-    const id = setInterval(load, 5000);
-    return () => clearInterval(id);
+    loadCore();
+    const id = setInterval(loadCore, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (tab !== "wallets") return;
+    let cancelled = false;
+    const loadWallets = async () => {
+      try {
+        const walletsRes = await fetch(`${API_URL}/api/wallets?limit=200`);
+        if (!walletsRes.ok || cancelled) return;
+        const data = await walletsRes.json();
+        if (Array.isArray(data.wallets)) {
+          startTransition(() => setWallets(data.wallets));
+        }
+      } catch {
+        /* ignore */
+      }
+    };
+    loadWallets();
+    const id = setInterval(loadWallets, 10000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
   }, [tab]);
 
-  const filterRows = (rows: Spread[]) =>
-    rows.filter((r) => {
+  const liveRows = useMemo(() => {
+    return live.filter((r) => {
       if (market !== "all" && r.market !== market) return false;
       if (r.spreadPct < minPct) return false;
       if (onlyCalls && !r.hasCall) return false;
       return true;
     });
+  }, [live, market, minPct, onlyCalls]);
 
-  const liveRows = useMemo(() => filterRows(live), [live, market, minPct, onlyCalls]);
-  const histRows = useMemo(() => filterRows(history), [history, market, minPct, onlyCalls]);
+  const histRows = useMemo(() => {
+    const filtered = history.filter((r) => {
+      if (market !== "all" && r.market !== market) return false;
+      if (r.spreadPct < minPct) return false;
+      if (onlyCalls && !r.hasCall) return false;
+      return true;
+    });
+    return filtered.length > HISTORY_LIMIT ? filtered.slice(0, HISTORY_LIMIT) : filtered;
+  }, [history, market, minPct, onlyCalls]);
+
+  const deferredLive = useDeferredValue(liveRows);
+  const deferredHist = useDeferredValue(histRows);
+  const deferredWallets = useDeferredValue(wallets);
 
   const onScan = async (symbol: string) => {
     try {
@@ -129,6 +169,11 @@ export default function HomePage() {
     } catch {
       /* ignore */
     }
+  };
+
+  const switchTab = (next: Tab) => {
+    if (next === tab) return;
+    startTransition(() => setTab(next));
   };
 
   return (
@@ -178,56 +223,68 @@ export default function HomePage() {
         <span className="muted">whales {whales.length}</span>
       </div>
 
-      <div className="tabs">
+      <div className="tabs" role="tablist">
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === "market"}
           className={`tab-btn ${tab === "market" ? "active" : ""}`}
-          onClick={() => setTab("market")}
+          onClick={() => switchTab("market")}
         >
           Market
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === "wallets"}
           className={`tab-btn ${tab === "wallets" ? "active" : ""}`}
-          onClick={() => setTab("wallets")}
+          onClick={() => switchTab("wallets")}
         >
           Wallets
         </button>
       </div>
 
-      {tab === "market" ? (
-        <>
-          <h2 className="section-title">Live now</h2>
-          <SpreadTable rows={liveRows} empty="Пока нет спредов выше порога — ждём данные BingX/DEX." />
+      <div
+        className="tab-panel"
+        role="tabpanel"
+        hidden={tab !== "market"}
+        aria-hidden={tab !== "market"}
+      >
+        <h2 className="section-title">Live now</h2>
+        <SpreadTable rows={deferredLive} empty="Пока нет спредов выше порога — ждём данные BingX/DEX." />
 
-          <h2 className="section-title">Last 5 minutes</h2>
-          <SpreadTable rows={histRows} empty="История за 5 минут пуста." />
-        </>
-      ) : (
-        <>
-          <div className="filters" style={{ marginBottom: 14 }}>
-            <label>
-              Whale scan
-              <input
-                type="text"
-                value={scanSymbol}
-                onChange={(e) => setScanSymbol(e.target.value.toUpperCase())}
-                placeholder="EVAA"
-              />
-            </label>
-            <button
-              type="button"
-              className="linkish"
-              style={{ marginTop: 18 }}
-              onClick={() => onScan(scanSymbol || "EVAA")}
-            >
-              Scan wallets
-            </button>
-          </div>
-          <ActivityPanel calls={calls} whales={whales} onScan={onScan} />
-          <WalletsPanel wallets={wallets} />
-        </>
-      )}
+        <h2 className="section-title">Last 5 minutes</h2>
+        <SpreadTable rows={deferredHist} empty="История за 5 минут пуста." />
+      </div>
+
+      <div
+        className="tab-panel"
+        role="tabpanel"
+        hidden={tab !== "wallets"}
+        aria-hidden={tab !== "wallets"}
+      >
+        <div className="filters" style={{ marginBottom: 14 }}>
+          <label>
+            Whale scan
+            <input
+              type="text"
+              value={scanSymbol}
+              onChange={(e) => setScanSymbol(e.target.value.toUpperCase())}
+              placeholder="EVAA"
+            />
+          </label>
+          <button
+            type="button"
+            className="linkish"
+            style={{ marginTop: 18 }}
+            onClick={() => onScan(scanSymbol || "EVAA")}
+          >
+            Scan wallets
+          </button>
+        </div>
+        <ActivityPanel calls={calls} whales={whales} onScan={onScan} />
+        <WalletsPanel wallets={deferredWallets} />
+      </div>
     </main>
   );
 }

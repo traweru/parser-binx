@@ -45,8 +45,8 @@ func NewBingXMeta(apiKey, apiSecret string) *BingXMeta {
 		spot:      make(map[string]SymbolMeta),
 		futures:   make(map[string]SymbolMeta),
 		deposits:  make(map[string]CoinDepositInfo),
-		apiKey:    apiKey,
-		apiSecret: apiSecret,
+		apiKey:    strings.TrimSpace(apiKey),
+		apiSecret: strings.TrimSpace(apiSecret),
 	}
 }
 
@@ -134,7 +134,8 @@ func (m *BingXMeta) refreshDeposits(ctx context.Context) {
 	}
 	params := url.Values{}
 	params.Set("timestamp", strconv.FormatInt(time.Now().UnixMilli(), 10))
-	query := encodeSorted(params)
+	// BingX signs the raw sorted key=value string (no URL-encoding).
+	query := encodeSortedRaw(params)
 	sig := signHMAC(m.apiSecret, query)
 	endpoint := "https://open-api.bingx.com/openApi/wallets/v1/capital/config/getall?" + query + "&signature=" + sig
 
@@ -152,36 +153,54 @@ func (m *BingXMeta) refreshDeposits(ctx context.Context) {
 	defer resp.Body.Close()
 
 	var body struct {
-		Code int `json:"code"`
-		Data []struct {
-			Coin        string `json:"coin"`
-			Name        string `json:"name"`
-			NetworkList []struct {
-				Network        string `json:"network"`
-				DepositEnable  bool   `json:"depositEnable"`
-				WithdrawEnable bool   `json:"withdrawEnable"`
-			} `json:"networkList"`
-		} `json:"data"`
+		Code int             `json:"code"`
+		Msg  string          `json:"msg"`
+		Data json.RawMessage `json:"data"`
 	}
 	if err := decodeJSON(resp, &body); err != nil {
 		log.Printf("bingx deposit config decode: %v", err)
 		return
 	}
-	next := make(map[string]CoinDepositInfo, len(body.Data))
-	for _, c := range body.Data {
+	if body.Code != 0 {
+		log.Printf("bingx deposit config api code=%d msg=%s", body.Code, body.Msg)
+		return
+	}
+	var coins []struct {
+		Coin        string `json:"coin"`
+		Name        string `json:"name"`
+		NetworkList []struct {
+			Network        string `json:"network"`
+			DepositEnable  any    `json:"depositEnable"`
+			WithdrawEnable any    `json:"withdrawEnable"`
+		} `json:"networkList"`
+	}
+	if len(body.Data) == 0 || string(body.Data) == "null" {
+		log.Printf("bingx deposit config: empty data")
+		return
+	}
+	if err := json.Unmarshal(body.Data, &coins); err != nil {
+		log.Printf("bingx deposit config data decode: %v", err)
+		return
+	}
+	next := make(map[string]CoinDepositInfo, len(coins))
+	for _, c := range coins {
 		info := CoinDepositInfo{Coin: strings.ToUpper(c.Coin)}
 		nets := make([]string, 0)
 		for _, n := range c.NetworkList {
-			if n.DepositEnable {
+			if anyBool(n.DepositEnable) {
 				info.DepositEnable = true
 				nets = append(nets, n.Network)
 			}
-			if n.WithdrawEnable {
+			if anyBool(n.WithdrawEnable) {
 				info.WithdrawEnable = true
 			}
 		}
 		info.Networks = nets
 		next[info.Coin] = info
+	}
+	if len(next) == 0 {
+		log.Printf("bingx deposit config: parsed 0 coins, keeping previous cache")
+		return
 	}
 	m.mu.Lock()
 	m.deposits = next
@@ -227,6 +246,27 @@ func (m *BingXMeta) HasDepositAPI() bool {
 	return m.apiKey != "" && m.apiSecret != ""
 }
 
+// HasDepositData is true only after a successful capital-config fetch.
+func (m *BingXMeta) HasDepositData() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.deposits) > 0
+}
+
+func anyBool(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case float64:
+		return t != 0
+	case string:
+		s := strings.ToLower(strings.TrimSpace(t))
+		return s == "true" || s == "1" || s == "yes"
+	default:
+		return false
+	}
+}
+
 func BingXTradeURL(market models.Market, symbol string) string {
 	raw := toBingXSymbol(symbol) // BTC-USDT
 	compact := strings.ReplaceAll(raw, "-", "")
@@ -237,6 +277,11 @@ func BingXTradeURL(market models.Market, symbol string) string {
 }
 
 func encodeSorted(v url.Values) string {
+	return encodeSortedRaw(v)
+}
+
+// encodeSortedRaw builds BingX canonical query string without URL-encoding values.
+func encodeSortedRaw(v url.Values) string {
 	keys := make([]string, 0, len(v))
 	for k := range v {
 		keys = append(keys, k)
@@ -244,12 +289,9 @@ func encodeSorted(v url.Values) string {
 	sort.Strings(keys)
 	parts := make([]string, 0, len(keys))
 	for _, k := range keys {
-		parts = append(parts, k+"="+url.QueryEscape(v.Get(k)))
+		parts = append(parts, k+"="+v.Get(k))
 	}
-	// BingX often wants unescaped values in signature string; use RawQuery style without extra escape for numbers
-	out := strings.Join(parts, "&")
-	out = strings.ReplaceAll(out, "%3A", ":")
-	return out
+	return strings.Join(parts, "&")
 }
 
 func signHMAC(secret, payload string) string {

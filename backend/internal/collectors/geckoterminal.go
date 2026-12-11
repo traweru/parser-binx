@@ -28,6 +28,12 @@ var geckoNetworks = map[string]string{
 	"scroll":    "scroll",
 	"zksync":    "zksync",
 	"ton":       "ton",
+	"mantle":    "mantle",
+	"sui":       "sui",
+	"aptos":     "aptos",
+	"starknet":  "starknet",
+	"cronos":    "cro",
+	"celo":      "celo",
 }
 
 func GeckoNetwork(chainID string) (string, bool) {
@@ -52,12 +58,16 @@ func FetchPoolTrades(ctx context.Context, chainID, pairAddress string, minUSD fl
 	if pairAddress == "" {
 		return nil, fmt.Errorf("empty pair address")
 	}
-	if minUSD <= 0 {
-		minUSD = 50
+	// minUSD < 0 means use API default filter; 0 includes tiny trades (needed for wash checks).
+	threshold := ""
+	if minUSD >= 0 {
+		threshold = strconv.FormatFloat(minUSD, 'f', 0, 64)
+	} else {
+		threshold = "50"
 	}
 	url := fmt.Sprintf(
 		"https://api.geckoterminal.com/api/v2/networks/%s/pools/%s/trades?trade_volume_in_usd_greater_than=%s",
-		net, pairAddress, strconv.FormatFloat(minUSD, 'f', 0, 64),
+		net, pairAddress, threshold,
 	)
 	var resp struct {
 		Data []struct {

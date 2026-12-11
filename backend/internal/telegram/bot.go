@@ -13,15 +13,25 @@ import (
 	tele "gopkg.in/telebot.v3"
 )
 
+type alertBand string
+
+const (
+	bandHigh   alertBand = "high"
+	bandMedium alertBand = "medium"
+	bandLow    alertBand = "low"
+	bandLFCH   alertBand = "lfch"
+)
+
+const alertCooldown = 10 * time.Minute
+
 type Bot struct {
 	cfg       config.Config
 	settings  *config.Settings
 	store     *store.Store
 	bot       *tele.Bot
 	mu        sync.Mutex
-	lastAlert map[string]time.Time
-	topicVIP  int
-	topicReg  int
+	lastAlert map[string]time.Time // market:symbol -> last sent; cooldown blocks flicker/dupes
+	topics    map[string]int       // "spot:high" -> thread id
 }
 
 func New(cfg config.Config, settings *config.Settings, st *store.Store) (*Bot, error) {
@@ -42,11 +52,27 @@ func New(cfg config.Config, settings *config.Settings, st *store.Store) (*Bot, e
 		store:     st,
 		bot:       b,
 		lastAlert: make(map[string]time.Time),
-		topicVIP:  cfg.TelegramTopicVIP,
-		topicReg:  cfg.TelegramTopicRegular,
+		topics:    topicMapFromConfig(cfg),
 	}
 	tb.register()
 	return tb, nil
+}
+
+func topicMapFromConfig(cfg config.Config) map[string]int {
+	return map[string]int{
+		"spot:high":       cfg.TelegramTopicSpotHigh,
+		"spot:medium":     cfg.TelegramTopicSpotMedium,
+		"spot:low":        cfg.TelegramTopicSpotLow,
+		"spot:lfch":       cfg.TelegramTopicSpotLFCH,
+		"futures:high":    cfg.TelegramTopicFuturesHigh,
+		"futures:medium":  cfg.TelegramTopicFuturesMedium,
+		"futures:low":     cfg.TelegramTopicFuturesLow,
+		"futures:lfch":    cfg.TelegramTopicFuturesLFCH,
+	}
+}
+
+func topicKey(market models.Market, band alertBand) string {
+	return string(market) + ":" + string(band)
 }
 
 func (b *Bot) register() {
@@ -177,37 +203,41 @@ func (b *Bot) cmdSetupTopics(c tele.Context) error {
 	if chat.Type != tele.ChatSuperGroup {
 		return c.Send("Нужна супергруппа с Topics (форум).\n1) Создай группу → Topics → On\n2) Добавь бота админом (manage topics)\n3) Напиши /setup_topics в группе")
 	}
-	vip, err := b.bot.CreateTopic(chat, &tele.Topic{Name: "VIP арбитраж"})
-	if err != nil {
-		return c.Send("Не удалось создать VIP тему (бот должен быть админом с Manage Topics): " + err.Error())
+
+	type spec struct {
+		key  string
+		name string
+		env  string
 	}
-	reg, err := b.bot.CreateTopic(chat, &tele.Topic{Name: "Обычный арбитраж"})
-	if err != nil {
-		return c.Send("VIP ok, обычная тема ошибка: " + err.Error())
+	specs := []spec{
+		{"spot:high", "SPOT HIGH", "TELEGRAM_TOPIC_SPOT_HIGH"},
+		{"spot:medium", "SPOT MEDIUM", "TELEGRAM_TOPIC_SPOT_MEDIUM"},
+		{"spot:low", "SPOT LOW", "TELEGRAM_TOPIC_SPOT_LOW"},
+		{"spot:lfch", "SPOT ЛФЧ (arb+50%)", "TELEGRAM_TOPIC_SPOT_LFCH"},
+		{"futures:high", "FUTURES HIGH", "TELEGRAM_TOPIC_FUTURES_HIGH"},
+		{"futures:medium", "FUTURES MEDIUM", "TELEGRAM_TOPIC_FUTURES_MEDIUM"},
+		{"futures:low", "FUTURES LOW", "TELEGRAM_TOPIC_FUTURES_LOW"},
+		{"futures:lfch", "FUTURES ЛФЧ (arb+50%)", "TELEGRAM_TOPIC_FUTURES_LFCH"},
 	}
+
+	ids := make(map[string]int, len(specs))
+	var lines []string
+	lines = append(lines, fmt.Sprintf("TELEGRAM_ALERT_CHAT_ID=%d", chat.ID))
+	for _, sp := range specs {
+		t, err := b.bot.CreateTopic(chat, &tele.Topic{Name: sp.name})
+		if err != nil {
+			return c.Send("Ошибка создания темы " + sp.name + ": " + err.Error() + "\n(бот = админ с Manage Topics)")
+		}
+		ids[sp.key] = t.ThreadID
+		lines = append(lines, fmt.Sprintf("%s=%d", sp.env, t.ThreadID))
+		_, _ = b.bot.Send(chat, sp.name+" — алерты этой ленты.", &tele.SendOptions{ThreadID: t.ThreadID})
+	}
+
 	b.mu.Lock()
-	b.topicVIP = vip.ThreadID
-	b.topicReg = reg.ThreadID
+	b.topics = ids
 	b.mu.Unlock()
 
-	markup := &tele.ReplyMarkup{}
-	btnBing := markup.URL("BingX", "https://bingx.com")
-	btnDex := markup.URL("DexScreener", "https://dexscreener.com")
-	markup.Inline(markup.Row(btnBing, btnDex))
-
-	_, _ = b.bot.Send(chat, "VIP арбитраж — полностью проверенный arb (deposit/withdraw/trade/swap).", &tele.SendOptions{
-		ThreadID:    vip.ThreadID,
-		ReplyMarkup: markup,
-	})
-	_, _ = b.bot.Send(chat, "Обычный арбитраж — большой спред без полного подтверждения (часто можно на фьючах).", &tele.SendOptions{
-		ThreadID:    reg.ThreadID,
-		ReplyMarkup: markup,
-	})
-
-	return c.Send(fmt.Sprintf(
-		"Темы созданы.\nTELEGRAM_ALERT_CHAT_ID=%d\nTELEGRAM_TOPIC_VIP=%d\nTELEGRAM_TOPIC_REGULAR=%d\nПропиши в .env и перезапусти бэкенд.",
-		chat.ID, vip.ThreadID, reg.ThreadID,
-	))
+	return c.Send("Темы Finder-style созданы.\n" + strings.Join(lines, "\n") + "\nПропиши в .env и перезапусти бэкенд.")
 }
 
 func (b *Bot) onChannelPost(c tele.Context) error {
@@ -263,47 +293,66 @@ func normalizeChannel(s string) string {
 	return strings.ToLower(s)
 }
 
-// AlertSpreads routes arb-ready spreads to VIP topic and large
-// unconfirmed spreads (>= TELEGRAM_ALERT_HIGH_PCT) to regular topic.
+func (b *Bot) classifyBand(s models.Spread) (alertBand, bool) {
+	high := b.cfg.TelegramBandHigh
+	med := b.cfg.TelegramBandMedium
+	low := b.cfg.TelegramBandLow
+	lfch := b.cfg.TelegramBandLFCH
+	if high <= 0 {
+		high = 15
+	}
+	if med <= 0 {
+		med = 7
+	}
+	if low <= 0 {
+		low = 3
+	}
+	if lfch <= 0 {
+		lfch = 50
+	}
+	// ЛФЧ = VIP mix: 100% arb (deposit+withdraw+swaps) AND spread >= 50%
+	if s.ArbReady && s.SpreadPct >= lfch {
+		return bandLFCH, true
+	}
+	switch {
+	case s.SpreadPct >= high:
+		return bandHigh, true
+	case s.SpreadPct >= med:
+		return bandMedium, true
+	case s.SpreadPct >= low:
+		return bandLow, true
+	default:
+		return "", false
+	}
+}
+
+func futuresHint(s models.Spread) string {
+	// Audience mostly shorts/longs futures off CEX↔DEX dislocation.
+	switch s.Direction {
+	case models.BuyCEXSellDex:
+		// CEX cheaper than DEX → long CEX / short overpriced side conceptually
+		return "Hint: CEX cheaper → LONG futures bias"
+	case models.BuyDexSellCEX:
+		return "Hint: CEX richer → SHORT futures bias"
+	default:
+		return ""
+	}
+}
+
+// AlertSpreads routes by market (spot/futures) and band (high/medium/low/lfch).
 func (b *Bot) AlertSpreads(spreads []models.Spread) {
 	if b.cfg.TelegramAlertChat == 0 {
 		return
 	}
-	minPct := b.settings.GetMinSpread()
-	highPct := b.cfg.TelegramAlertHighPct
-	if highPct <= 0 {
-		highPct = 25
-	}
-	now := time.Now()
 	for _, s := range spreads {
-		vipOK := s.ArbReady && s.SpreadPct >= minPct
-		regOK := !s.ArbReady && s.SpreadPct >= highPct
-		if !vipOK && !regOK {
+		band, ok := b.classifyBand(s)
+		if !ok {
 			continue
 		}
-		kind := "regular"
-		if vipOK {
-			kind = "vip"
-		}
-		key := kind + ":" + string(s.Market) + ":" + s.Symbol
+		tk := topicKey(s.Market, band)
 		b.mu.Lock()
-		last, ok := b.lastAlert[key]
-		if ok && now.Sub(last) < 2*time.Minute {
-			b.mu.Unlock()
-			continue
-		}
-		b.lastAlert[key] = now
-		topicVIP, topicReg := b.topicVIP, b.topicReg
+		threadID := b.topics[tk]
 		b.mu.Unlock()
-
-		threadID := 0
-		tag := "ОБЫЧНЫЙ"
-		if vipOK {
-			threadID = topicVIP
-			tag = "VIP"
-		} else {
-			threadID = topicReg
-		}
 
 		dep, wd := "?", "?"
 		if s.DepositEnable != nil {
@@ -321,6 +370,21 @@ func (b *Bot) AlertSpreads(spreads []models.Spread) {
 			}
 		}
 
+		arbTag := "NO"
+		if s.ArbReady {
+			arbTag = "YES"
+		}
+
+		// Same coin: at most once per 10m. If spread flickered away and back sooner — skip.
+		key := string(s.Market) + ":" + s.Symbol
+		now := time.Now()
+		b.mu.Lock()
+		if last, ok := b.lastAlert[key]; ok && now.Sub(last) < alertCooldown {
+			b.mu.Unlock()
+			continue
+		}
+		b.mu.Unlock()
+
 		bingURL := s.BingXTradeURL
 		if bingURL == "" {
 			bingURL = "https://bingx.com"
@@ -333,23 +397,40 @@ func (b *Bot) AlertSpreads(spreads []models.Spread) {
 			dexURL = "https://dexscreener.com"
 		}
 
+		bandLabel := strings.ToUpper(string(band))
+		if band == bandLFCH {
+			bandLabel = "ЛФЧ"
+		}
 		text := fmt.Sprintf(
-			"[%s] %s %.2f%%\n%s %s\nBingX: %.6g | DEX: %.6g\nDir: %s | Liq: %.0f\nDeposit: %s | Withdraw: %s\nTradable: %v | DEX swap: %v",
-			tag, s.Symbol, s.SpreadPct, s.Market, s.Symbol, s.CEXPrice, s.DEXPrice, s.Direction, s.DEXLiq,
-			dep, wd, s.BingXTradable, s.DexSwappable,
+			"[%s %s] %s %.2f%%\nBingX: %.6g | DEX: %.6g\nDir: %s | Liq: %.0f\nArb Ready: %s\nDeposit: %s | Withdraw: %s\nTradable: %v | DEX swap: %v",
+			strings.ToUpper(string(s.Market)), bandLabel, s.Symbol, s.SpreadPct,
+			s.CEXPrice, s.DEXPrice, s.Direction, s.DEXLiq, arbTag, dep, wd, s.BingXTradable, s.DexSwappable,
 		)
+		if hint := futuresHint(s); hint != "" && s.Market == models.MarketFutures {
+			text += "\n" + hint
+		}
 
 		markup := &tele.ReplyMarkup{}
 		btnBing := markup.URL("BingX", bingURL)
 		btnDex := markup.URL("DexScreener", dexURL)
 		markup.Inline(markup.Row(btnBing, btnDex))
 
-		opts := &tele.SendOptions{ReplyMarkup: markup, DisableWebPagePreview: true}
-		if threadID > 1 {
-			opts.ThreadID = threadID
+		if threadID <= 1 {
+			log.Printf("telegram alert skip [%s] %s: topic id not set (run /setup_topics)", tk, s.Symbol)
+			continue
+		}
+		opts := &tele.SendOptions{
+			ReplyMarkup:           markup,
+			DisableWebPagePreview: true,
+			ThreadID:              threadID,
 		}
 		if _, err := b.bot.Send(&tele.Chat{ID: b.cfg.TelegramAlertChat}, text, opts); err != nil {
-			log.Printf("telegram alert send: %v", err)
+			log.Printf("telegram alert send failed [%s] %s %.2f%%: %v", tk, s.Symbol, s.SpreadPct, err)
+			continue
 		}
+		b.mu.Lock()
+		b.lastAlert[key] = now
+		b.mu.Unlock()
+		log.Printf("telegram alert sent [%s] %s %.2f%% topic=%d", tk, s.Symbol, s.SpreadPct, threadID)
 	}
 }

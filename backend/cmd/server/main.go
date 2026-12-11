@@ -46,8 +46,9 @@ func main() {
 	}
 
 	book := collectors.NewPriceBook()
-	dex := collectors.NewDexCache(cfg.DexCacheSeconds, cfg.MinDEXLiquidity)
+	dex := collectors.NewDexCache(cfg.DexCacheSeconds, cfg.MinDEXLiquidity, cfg.MinDEXVolumeH24)
 	meta := collectors.NewBingXMeta(cfg.BingXAPIKey, cfg.BingXAPISecret)
+	quality := collectors.NewPoolQualityCache(15 * time.Minute)
 	hub := api.NewHub()
 	whales := engine.NewWhaleScanner(cfg, wallets)
 
@@ -61,12 +62,21 @@ func main() {
 			tgBot = bot
 			alertFn = bot.AlertSpreads
 			go bot.Start()
+			log.Printf("telegram alerts: chat=%d bands high/med/low/lfch=%.1f/%.1f/%.1f/%.1f topics spot=%d/%d/%d/%d fut=%d/%d/%d/%d",
+				cfg.TelegramAlertChat,
+				cfg.TelegramBandHigh, cfg.TelegramBandMedium, cfg.TelegramBandLow, cfg.TelegramBandLFCH,
+				cfg.TelegramTopicSpotHigh, cfg.TelegramTopicSpotMedium, cfg.TelegramTopicSpotLow, cfg.TelegramTopicSpotLFCH,
+				cfg.TelegramTopicFuturesHigh, cfg.TelegramTopicFuturesMedium, cfg.TelegramTopicFuturesLow, cfg.TelegramTopicFuturesLFCH,
+			)
+			if cfg.TelegramAlertChat == 0 {
+				log.Println("telegram: TELEGRAM_ALERT_CHAT_ID empty — alerts will not be sent")
+			}
 		}
 	} else {
 		log.Println("telegram: TELEGRAM_BOT_TOKEN not set, bot disabled")
 	}
 
-	eng := engine.New(cfg, settings, book, dex, meta, st, hub, alertFn, whales)
+	eng := engine.New(cfg, settings, book, dex, meta, st, hub, alertFn, whales, quality)
 	go eng.Run(ctx)
 
 	log.Printf("scan limits: dex=%d ws=%d whaleSpread>=%.1f%%", cfg.MaxDexSymbols, cfg.MaxWSSymbols, cfg.WhaleSpreadPct)

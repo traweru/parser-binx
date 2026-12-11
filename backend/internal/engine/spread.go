@@ -29,10 +29,11 @@ type Engine struct {
 	hub      Hub
 	alert    AlertFunc
 	whales   *WhaleScanner
+	quality  *collectors.PoolQualityCache
 }
 
-func New(cfg config.Config, settings *config.Settings, book *collectors.PriceBook, dex *collectors.DexCache, meta *collectors.BingXMeta, st *store.Store, hub Hub, alert AlertFunc, whales *WhaleScanner) *Engine {
-	return &Engine{cfg: cfg, settings: settings, book: book, dex: dex, meta: meta, store: st, hub: hub, alert: alert, whales: whales}
+func New(cfg config.Config, settings *config.Settings, book *collectors.PriceBook, dex *collectors.DexCache, meta *collectors.BingXMeta, st *store.Store, hub Hub, alert AlertFunc, whales *WhaleScanner, quality *collectors.PoolQualityCache) *Engine {
+	return &Engine{cfg: cfg, settings: settings, book: book, dex: dex, meta: meta, store: st, hub: hub, alert: alert, whales: whales, quality: quality}
 }
 
 func (e *Engine) Run(ctx context.Context) {
@@ -112,7 +113,18 @@ func (e *Engine) compute() []models.Spread {
 		if t.Volume24h > 0 && t.Volume24h < e.cfg.MinCEXVolume {
 			continue
 		}
-		dex, ok := e.dex.BestFor(t.Symbol, t.Last)
+		base := collectors.BaseSymbol(t.Symbol)
+		var preferChains []string
+		if e.meta != nil && e.meta.HasDepositData() {
+			if info, ok := e.meta.Deposit(base); ok && len(info.Networks) > 0 {
+				preferChains = collectors.DexChainsForBingXNetworks(info.Networks)
+				// Deposit networks known but none map to a DexScreener chain → no arb path.
+				if len(preferChains) == 0 {
+					continue
+				}
+			}
+		}
+		dex, ok := e.dex.BestFor(t.Symbol, t.Last, preferChains)
 		if !ok || dex.PriceUSD <= 0 {
 			continue
 		}
@@ -145,9 +157,14 @@ func (e *Engine) compute() []models.Spread {
 		if bestPct < minPct {
 			continue
 		}
+		// Only spend Gecko trade-checks on pairs that already look like a spread.
+		if e.quality != nil && dex.PairAddr != "" && dex.ChainID != "" {
+			if !e.quality.Allow(context.Background(), dex.ChainID, dex.PairAddr) {
+				continue
+			}
+		}
 
-		hasCall, side := e.store.HasCall(collectors.BaseSymbol(t.Symbol))
-		base := collectors.BaseSymbol(t.Symbol)
+		hasCall, side := e.store.HasCall(base)
 		bingxOK := true
 		if e.meta != nil {
 			bingxOK = e.meta.Tradable(t.Market, t.Symbol)
@@ -175,7 +192,7 @@ func (e *Engine) compute() []models.Spread {
 			CallSide:      side,
 			SeenAt:        now,
 		}
-		if e.meta != nil && e.meta.HasDepositAPI() {
+		if e.meta != nil && e.meta.HasDepositData() {
 			if info, ok := e.meta.Deposit(base); ok {
 				de, we := info.DepositEnable, info.WithdrawEnable
 				sp.DepositEnable = &de
@@ -189,25 +206,22 @@ func (e *Engine) compute() []models.Spread {
 				sp.WithdrawEnable = &f
 			}
 		}
-		sp.ArbReady = sp.BingXTradable && sp.DexSwappable
-		if !sp.BingXTradable {
+		// Arb Ready = BingX trade + DEX swap + deposit + withdraw on a matching network.
+		switch {
+		case !sp.BingXTradable:
 			sp.ArbBlockReason = "bingx_trade_closed"
-		} else if !sp.DexSwappable {
+		case !sp.DexSwappable:
 			sp.ArbBlockReason = "dex_swap_unavailable"
-		}
-		if e.meta != nil && e.meta.HasDepositAPI() {
-			if sp.DepositEnable == nil || sp.WithdrawEnable == nil {
-				sp.ArbReady = false
-				if sp.ArbBlockReason == "" {
-					sp.ArbBlockReason = "deposit_status_unknown"
-				}
-			} else if !*sp.DepositEnable {
-				sp.ArbReady = false
-				sp.ArbBlockReason = "deposit_closed"
-			} else if !*sp.WithdrawEnable {
-				sp.ArbReady = false
-				sp.ArbBlockReason = "withdraw_closed"
-			}
+		case !sp.DepositKnown || sp.DepositEnable == nil || sp.WithdrawEnable == nil:
+			sp.ArbBlockReason = "deposit_status_unknown"
+		case !*sp.DepositEnable:
+			sp.ArbBlockReason = "deposit_closed"
+		case !*sp.WithdrawEnable:
+			sp.ArbBlockReason = "withdraw_closed"
+		case len(sp.DepositNetworks) > 0 && !collectors.ChainMatchesDeposit(sp.ChainID, sp.DepositNetworks):
+			sp.ArbBlockReason = "dex_wrong_network"
+		default:
+			sp.ArbReady = true
 		}
 		out = append(out, sp)
 	}
